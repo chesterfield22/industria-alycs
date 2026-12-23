@@ -1,0 +1,44 @@
+name: actualizar-datos
+
+# Lunes a viernes: relee las fichas de CNV, baja solo los balances nuevos, consulta BCRA e INDEC, recalcula y publica los
+# CSV en la rama "data", que es lo que lee la planilla. La rama guarda un solo commit: datos y estado de la ultima corrida.
+on:
+  schedule:
+    - cron: '20 10 * * 1-5'   # 07:20 de Buenos Aires
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: actualizar-datos
+  cancel-in-progress: false
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Estado de la corrida anterior
+        run: |
+          git clone -q --depth 1 -b data "https://github.com/${{ github.repository }}" prev || mkdir prev
+          mkdir -p estado
+          if [ -d prev/estado ]; then cp prev/estado/*.json estado/; elif [ -d datos ]; then cp datos/*.json estado/; fi
+      - name: Bajar lo nuevo
+        run: python bajar.py estado
+      - name: Calcular
+        run: python calcular.py estado salida
+      - name: Controles
+        run: python controlar.py salida prev
+      - name: Publicar en la rama data
+        run: |
+          mkdir pub && cp salida/*.csv pub/ && cp -r estado pub/estado && cd pub
+          git init -q -b data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A && git commit -qm "Datos $(TZ=America/Argentina/Buenos_Aires date +'%F %H:%M')"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" data
