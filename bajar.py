@@ -12,14 +12,19 @@ AIF = 'https://aif2.cnv.gov.ar/Presentations/publicview/{}'
 BCRA = 'https://api.bcra.gob.ar/centraldedeudores/v1.0/Deudas/{}'
 MES = dict(ene=1, feb=2, mar=3, abr=4, may=5, jun=6, jul=7, ago=8, sep=9, oct=10, nov=11, dic=12)
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 5
-err, lock = [], threading.Lock()
+err, cont, lock, T0 = [], [0], threading.Lock(), time.time()
 
 
 def get(url, intentos=3):
     for i in range(intentos):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
+            a = time.time()
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as r:
                 t = r.read().decode('utf-8', 'ignore')
+            with lock:
+                cont[0] += 1
+                if cont[0] <= 5 or cont[0] % 50 == 0:
+                    print(cont[0], 'pedidos', url[8:60], len(t), 'bytes', round(time.time() - a, 1), 's; total', round(time.time() - T0), 's', flush=True)
             time.sleep(0.3)
             return t
         except Exception as e:
@@ -27,6 +32,11 @@ def get(url, intentos=3):
             if cod == 404 or i == intentos - 1:
                 with lock:
                     err.append([url, f'{type(e).__name__} {cod or str(e)[:80]}'])
+                    if len(err) <= 10:
+                        print('error', err[-1], flush=True)
+                    if len(err) >= 25 and cont[0] < 25:
+                        print('La fuente no responde desde aca: se corta la corrida.', flush=True)
+                        os._exit(1)
                 return None
             time.sleep(4 * (i + 1))
 
