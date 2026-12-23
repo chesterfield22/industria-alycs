@@ -1,49 +1,56 @@
-"""Baja de CNV los ultimos balances de las ALyCs del padron y, de BCRA, su situacion en la Central de Deudores.
-Salidas: datos/presentaciones.json, datos/balances.json, datos/deuda.json, datos/resumen.json
-Uso: python bajar.py [cierres por ALyC, 5 por defecto]"""
-import html, json, os, re, sys, time, threading, urllib.request
+"""Baja de CNV las presentaciones de balances de las ALyCs del padron y, de BCRA e INDEC, deuda, cheques e indices.
+
+Incremental: relee la ficha de cada agente y solo descarga los balances que no tiene. Si una fuente falla para un agente,
+conserva su dato anterior. Si CNV no responde para casi todos, termina con error y no se publica nada.
+Uso: python bajar.py carpeta_estado [--sin-bcra]"""
+import html, json, os, re, sys, threading, time, urllib.error, urllib.request
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from calcular import elegir, manual
 
 UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
       'Accept-Language': 'es-AR,es;q=0.9'}
 FICHA = 'https://www.cnv.gov.ar/SitioWeb/RegistrosPublicos/DetallesRegistrosPublicos/{}?tipoEntidadId=2&tipoAgente={}'
 AIF = 'https://aif2.cnv.gov.ar/Presentations/publicview/{}'
-BCRA = 'https://api.bcra.gob.ar/centraldedeudores/v1.0/Deudas/{}'
-MES = dict(ene=1, feb=2, mar=3, abr=4, may=5, jun=6, jul=7, ago=8, sep=9, oct=10, nov=11, dic=12)
-N = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+DEUDA = 'https://api.bcra.gob.ar/centraldedeudores/v1.0/Deudas/{}'
+CHEQ = 'https://api.bcra.gob.ar/centraldedeudores/v1.0/Deudas/ChequesRechazados/{}'
+SERIE = 'https://api.bcra.gob.ar/estadisticas/v4.0/Monetarias/{}?desde={}&limit=3000'
+IPC = 'https://apis.datos.gob.ar/series/api/series/?ids=148.3_INIVELNAL_DICI_M_26&limit=5000&format=json'
+MES = dict(ene=1, feb=2, mar=3, abr=4, may=5, jun=6, jul=7, ago=8, sep=9, set=9, oct=10, nov=11, dic=12)
 err, cont, lock, T0 = [], [0], threading.Lock(), time.time()
 
 
 def get(url, intentos=3):
+    """(texto, codigo). Codigo 404 no es un error: BCRA lo usa para 'sin datos'."""
     for i in range(intentos):
         try:
-            a = time.time()
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as r:
                 t = r.read().decode('utf-8', 'ignore')
             with lock:
                 cont[0] += 1
-                if cont[0] <= 5 or cont[0] % 50 == 0:
-                    print(cont[0], 'pedidos', url[8:60], len(t), 'bytes', round(time.time() - a, 1), 's; total', round(time.time() - T0), 's', flush=True)
+                if cont[0] % 100 == 0:
+                    print(cont[0], 'pedidos', round(time.time() - T0), 's', flush=True)
             time.sleep(0.3)
-            return t
+            return t, 200
         except Exception as e:
             cod = getattr(e, 'code', None)
-            if cod == 404 or i == intentos - 1:
+            if cod == 404:
+                return None, 404
+            if i == intentos - 1:
                 with lock:
                     err.append([url, f'{type(e).__name__} {cod or str(e)[:80]}'])
                     if len(err) <= 10:
                         print('error', err[-1], flush=True)
                     if len(err) >= 25 and cont[0] < 25:
-                        print('La fuente no responde desde aca: se corta la corrida.', flush=True)
+                        print('La fuente no responde: se corta la corrida.', flush=True)
                         os._exit(1)
-                return None
+                return None, cod or 0
             time.sleep(4 * (i + 1))
 
 
 def ficha(p):
-    ident, mat, cuit, cat, tipo, nombre = p.split('|')
-    h = get(FICHA.format(ident, tipo))
+    h, _ = get(FICHA.format(p['id'], p['tipo']))
     filas = {}
     for tr in re.findall(r'<tr[\s\S]*?</tr>', h or ''):
         t = re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', tr))).strip()
@@ -57,22 +64,12 @@ def ficha(p):
         d = lambda k: (re.search(k + r': ([^-]+?)(?: -|$)', t) or [None, ''])[1].strip()
         filas[g.group(0).lower()] = dict(pres=f'{f.group(3)}-{MES[f.group(2).lower()]:02d}-{int(f.group(1)):02d}', cierre=c.group(1),
                                          norma=d('NORMA CONTABLE'), tipo=d('TIPO BALANCE'), per=d('PERIODICIDAD').split(' FECHA')[0])
-    return cuit, dict(ok=bool(h), mat=mat, nombre=nombre, filas=filas)
-
-
-def elegir(filas):
-    """Por cada cierre: ultima presentacion, individual antes que consolidado."""
-    x = {}
-    for g, f in filas.items():
-        k = (f['tipo'].upper().startswith('INDIV'), f['pres'])
-        if f['cierre'] not in x or k > x[f['cierre']][0]:
-            x[f['cierre']] = (k, g)
-    return [x[c][1] for c in sorted(x, reverse=True)[:N]]
+    return p['cuit'], dict(ok=bool(h), mat=p['matricula'], nombre=p['razon_social'], filas=filas)
 
 
 def balance(a):
     cuit, g = a
-    h = get(AIF.format(g))
+    h, _ = get(AIF.format(g))
     m = re.search(r'<modeloDatos>[\s\S]*?</modeloDatos>', h or '')
     if not m:
         return g, None
@@ -92,33 +89,84 @@ def balance(a):
                                                'NormasContablesAplicadas', 'ODCCantidadEmpleados', 'ODBNombreAuditor', 'ODBRazonSocialEstudioAuditor')})
 
 
-def deuda(p):
-    c = p.split('|')[2]
-    t = get(BCRA.format(c), 2)
+def bcra(a):
+    """Deuda y peor situacion del ultimo mes; cheques rechazados que informa la Central. Lo que falla conserva el dato anterior."""
+    p, ant = a
+    r = dict(ant or {})
+    t, cod = get(DEUDA.format(p['cuit']), 2)
     try:
-        r = json.loads(t)['results']['periodos'][0]
-        return c, dict(periodo=r['periodo'], monto=sum(e['monto'] for e in r['entidades']), sit=max(e['situacion'] for e in r['entidades']))
-    except Exception:
-        return c, None
+        if cod == 404:
+            r.update(periodo=None, monto=None, sit=None)
+        elif t:
+            x = json.loads(t)['results']['periodos'][0]
+            r.update(periodo=x['periodo'], monto=sum(e['monto'] for e in x['entidades']), sit=max(e['situacion'] for e in x['entidades']))
+        t, cod = get(CHEQ.format(p['cuit']), 2)
+        if cod == 404:
+            r.update(cheques=0, ultimo=None)
+        elif t:
+            d = [q for z in json.loads(t)['results']['causales'] for e in z['entidades'] for q in e['detalle']]
+            r.update(cheques=len(d), ultimo=max((q['fechaRechazo'] for q in d), default=None))
+    except Exception as e:
+        err.append([p['cuit'], f'BCRA {type(e).__name__}'])
+    return p['cuit'], r
+
+
+def indices():
+    """Ultimos 14 meses de IPC, UVA y A3500 (ultimo dato de cada mes)."""
+    r = defaultdict(dict)
+    try:
+        for f, v in json.loads(get(IPC)[0])['data']:
+            r[f[:4] + f[5:7]]['ipc'] = v
+    except Exception as e:
+        err.append(['IPC', type(e).__name__])
+    desde = f'{datetime.now().year - 1}-{datetime.now().month:02d}-01'
+    for n, k in ((31, 'uva'), (5, 'a3500')):
+        try:
+            for x in sorted(json.loads(get(SERIE.format(n, desde))[0])['results'][0]['detalle'], key=lambda x: x['fecha']):
+                if x['fecha'] <= datetime.now().strftime('%Y-%m-%d'):
+                    r[x['fecha'][:4] + x['fecha'][5:7]][k] = x['valor']
+        except Exception as e:
+            err.append([k, type(e).__name__])
+    m = sorted(r)[-14:]
+    return {k: r[k] for k in m}
 
 
 if __name__ == '__main__':
-    t0 = time.time()
-    P = json.load(open('padron.json'))
+    est = sys.argv[1]
+    os.makedirs(est, exist_ok=True)
+    ruta = lambda n: os.path.join(est, n + '.json')
+    lee = lambda n: json.load(open(ruta(n), encoding='utf-8')) if os.path.exists(ruta(n)) else {}
+    F0, B, D, IX, R0 = lee('presentaciones'), lee('balances'), lee('deuda'), lee('indices'), lee('resumen')
+    P = manual('padron.csv')
+    exc = {e['guid'].lower() for e in manual('excluir.csv')}
+    ahora = datetime.now(timezone.utc).isoformat(timespec='seconds')
     with ThreadPoolExecutor(4) as ex:
-        F = dict(ex.map(ficha, P))
-        print('fichas', len(F), 'con respuesta', sum(v['ok'] for v in F.values()), 'con balances', sum(bool(v['filas']) for v in F.values()), round(time.time() - t0), 's', flush=True)
-        pedir = [(c, g) for c, v in F.items() for g in elegir(v['filas'])]
-        B = {}
+        F, mal = {}, []
+        for c, f in ex.map(ficha, P):
+            ant = F0.get(c)
+            # una ficha que no responde, o que de golpe viene sin balances, no pisa lo que ya habia
+            if not f['ok'] or (ant and len(f['filas']) < .8 * len(ant['filas'])):
+                mal.append(c)
+                f = ant or f
+            F[c] = f
+        print('fichas', len(F), 'con problemas', len(mal), round(time.time() - T0), 's', flush=True)
+        if len(mal) > .1 * len(P):
+            sys.exit('Mas del 10% de las fichas no respondio: no se publica.')
+        pedir = [(c, g) for c, f in F.items() for g in elegir({g: x for g, x in f['filas'].items() if g not in exc}) if g not in B]
+        nuevos = 0
         for g, b in ex.map(balance, pedir):
             if b:
                 B[g] = b
-        print('balances pedidos', len(pedir), 'leidos', len(B), round(time.time() - t0), 's', flush=True)
-        D = dict(ex.map(deuda, P))
-        print('BCRA', sum(v is not None for v in D.values()), 'con deuda de', len(D), flush=True)
-    os.makedirs('datos', exist_ok=True)
-    w = lambda n, o: json.dump(o, open(f'datos/{n}.json', 'w'), ensure_ascii=False, separators=(',', ':'))
-    w('presentaciones', F); w('balances', B); w('deuda', D)
-    w('resumen', dict(generado=datetime.now(timezone.utc).isoformat(timespec='seconds'), fichas=len(F), fichas_ok=sum(v['ok'] for v in F.values()),
-                      con_balance=sum(bool(v['filas']) for v in F.values()), balances=len(B), pedidos=len(pedir), segundos=round(time.time() - t0), errores=err))
+                nuevos += 1
+        print('balances pedidos', len(pedir), 'leidos', nuevos, round(time.time() - T0), 's', flush=True)
+        con_bcra = '--sin-bcra' not in sys.argv
+        if con_bcra:
+            D = dict(ex.map(bcra, [(p, D.get(p['cuit'])) for p in P]))
+            print('BCRA', sum(bool(v.get('periodo')) for v in D.values()), 'con deuda;', sum(bool(v.get('cheques')) for v in D.values()), 'con cheques', round(time.time() - T0), 's', flush=True)
+    IX.update({k: {**IX.get(k, {}), **v} for k, v in indices().items()})
+    print('indices', max(IX, default=''), IX.get(max(IX, default='')), flush=True)
+    for n, o in (('presentaciones', F), ('balances', B), ('deuda', D), ('indices', IX),
+                 ('resumen', dict(generado=ahora, bcra=ahora if con_bcra else R0.get('bcra'), fichas_ok=len(F) - len(mal), nuevos=nuevos, pedidos=len(pedir),
+                                  segundos=round(time.time() - T0), fichas_mal=mal, errores=err[:50]))):
+        json.dump(o, open(ruta(n), 'w', encoding='utf-8'), ensure_ascii=False, separators=(',', ':'))
     print('errores', len(err), err[:10])
