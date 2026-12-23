@@ -102,10 +102,11 @@ def bcra(a):
             r.update(periodo=x['periodo'], monto=sum(e['monto'] for e in x['entidades']), sit=max(e['situacion'] for e in x['entidades']))
         t, cod = get(CHEQ.format(p['cuit']), 2)
         if cod == 404:
-            r.update(cheques=0, ultimo=None)
+            r.update(cheques=0, ultimo=None, monto_cheques=None, sin_pago=None)
         elif t:
             d = [q for z in json.loads(t)['results']['causales'] for e in z['entidades'] for q in e['detalle']]
-            r.update(cheques=len(d), ultimo=max((q['fechaRechazo'] for q in d), default=None))
+            r.update(cheques=len(d), ultimo=max((q['fechaRechazo'] for q in d), default=None),
+                     monto_cheques=sum(q['monto'] for q in d), sin_pago=sum(not q.get('fechaPago') for q in d))
     except Exception as e:
         err.append([p['cuit'], f'BCRA {type(e).__name__}'])
     return p['cuit'], r

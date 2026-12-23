@@ -302,8 +302,9 @@ if __name__ == '__main__':
     escribir(f'{sal}/indices.csv', ['Mes', 'Fin de mes', 'IPC', 'UVA', 'A3500'], [[m] + ['' if x is None else x for x in IX[m]] for m in sorted(IX)])
     D = lee('deuda')
     per = max((x['periodo'] for x in D.values() if x and x.get('periodo')), default='')
-    escribir(f'{sal}/bcra.csv', ['CUIT', 'Período', 'Peor situación', 'Deuda (M$)', 'Cheques rechazados', 'Último rechazo'],
-             [[cu, *(['', '', ''] if not (x := D.get(cu) or {}).get('periodo') else [x['periodo'], x['sit'], round(x['monto'] / 1000, 3)]), x.get('cheques') or '', x.get('ultimo') or ''] for cu in c.U])
+    escribir(f'{sal}/bcra.csv', ['CUIT', 'Período', 'Peor situación', 'Deuda (M$)', 'Cheques rechazados', 'Último rechazo', 'Monto rechazado (M$)', 'Sin fecha de pago'],
+             [[cu, *(['', '', ''] if not (x := D.get(cu) or {}).get('periodo') else [x['periodo'], x['sit'], round(x['monto'] / 1000, 3)]), x.get('cheques') or '', x.get('ultimo') or '',
+               *([round(x['monto_cheques'] / 1e6, 6), x['sin_pago']] if x.get('cheques') and x.get('monto_cheques') is not None else ['', ''])] for cu in c.U])
     datos = sum(r[8] != '' for r in filas)
     pend = [f'{r[1]} ({r[2]})' for r in filas if 'sin tabla' in r[23] or 'vino vacía' in r[23]]
     escribir(f'{sal}/meta.csv', ['Clave', 'Valor'], [
