@@ -1,10 +1,16 @@
 name: actualizar-datos
 
-# Lunes a viernes: relee las fichas de CNV, baja solo los balances nuevos, consulta BCRA e INDEC, recalcula y publica los
-# CSV en la rama "data", que es lo que lee la planilla. La rama guarda un solo commit: datos y estado de la ultima corrida.
+# La primera corrida de cada dia habil es completa: relee las fichas de CNV, baja los balances nuevos, consulta BCRA e INDEC y
+# recalcula. Las demas del dia solo actualizan el AUM de las gerentes, si Industria Fondos publico algo nuevo.
+# GitHub suele demorar varias horas los horarios programados: por eso hay varios.
+# Publica en la rama "data", que es lo que lee la planilla. Esa rama guarda un solo commit: datos y estado de la ultima corrida.
 on:
   schedule:
-    - cron: '20 10 * * 1-5'   # 07:20 de Buenos Aires
+    - cron: '13 3 * * 2-6'    # 00:13 de Buenos Aires, martes a sabado
+    - cron: '37 9 * * 1-5'    # 06:37
+    - cron: '43 13 * * 1-5'   # 10:43
+    - cron: '52 17 * * 1-5'   # 14:52
+    - cron: '22 21 * * 1-5'   # 18:22
   workflow_dispatch:
 
 permissions:
@@ -24,21 +30,46 @@ jobs:
         with:
           python-version: '3.12'
       - name: Estado de la corrida anterior
+        id: modo
         run: |
           git clone -q --depth 1 -b data "https://github.com/${{ github.repository }}" prev || mkdir prev
-          mkdir -p estado
-          if [ -d prev/estado ]; then cp prev/estado/*.json estado/; elif [ -d datos ]; then cp datos/*.json estado/; fi
+          mkdir -p estado salida
+          if [ -d prev/estado ]; then cp prev/estado/*.json estado/; fi
+          ultima=$(grep '^Actualizado,' prev/meta.csv 2>/dev/null | cut -d, -f2 | cut -c1-10)
+          hoy=$(TZ=America/Argentina/Buenos_Aires date +%F)
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$ultima" = "$hoy" ]; then
+            echo "Ya hubo una corrida completa hoy: solo AUM."; echo "completa=no" >> "$GITHUB_OUTPUT"; cp prev/*.csv salida/
+          else
+            echo "completa=si" >> "$GITHUB_OUTPUT"
+          fi
       - name: Bajar lo nuevo
+        if: steps.modo.outputs.completa == 'si'
         run: python bajar.py estado
       - name: Calcular
+        if: steps.modo.outputs.completa == 'si'
         run: python calcular.py estado salida
       - name: Controles
+        if: steps.modo.outputs.completa == 'si'
         run: python controlar.py salida prev
+      - name: AUM de las gerentes
+        run: python fondos.py salida prev
       - name: Publicar en la rama data
         run: |
+          if [ "${{ steps.modo.outputs.completa }}" = "no" ]; then
+            igual=si; for f in salida/*.csv; do cmp -s "$f" "prev/$(basename "$f")" || igual=no; done
+            if [ "$igual" = "si" ]; then echo "Sin cambios: no se publica."; exit 0; fi
+          fi
           mkdir pub && cp salida/*.csv pub/ && cp -r estado pub/estado && cd pub
           git init -q -b data
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A && git commit -qm "Datos $(TZ=America/Argentina/Buenos_Aires date +'%F %H:%M')"
           git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" data
+      - name: Mantener activos los horarios (GitHub los apaga tras 60 dias sin cambios en main)
+        run: |
+          dias=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          if [ "$dias" -ge 45 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -q --allow-empty -m "Mantener activos los horarios" && git push -q origin HEAD:main
+          fi
